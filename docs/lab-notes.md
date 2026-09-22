@@ -35,7 +35,7 @@ issues hit, and how they were resolved. This becomes the basis for
 - **Disk:** 60GB, VDI, dynamically allocated
 - **Firmware:** BIOS (not EFI) — chosen for simplicity; EFI isn't needed
   for this lab and adds unnecessary complexity/boot issues in VirtualBox
-- **Network:** NAT (initial setup) — will switch to host-only/internal
+- **Network:** Host-only Adapter — switched from initial NAT setup
   network once a client VM is added so it can properly reach the DC
 
 ## Installer choices
@@ -76,9 +76,9 @@ issues hit, and how they were resolved. This becomes the basis for
 
 ## Static IP configuration (DC)
 
-- **IP address:** `10.0.2.15`
+- **IP address:** `192.168.56.10`
 - **Subnet mask:** `255.255.255.0`
-- **Default gateway:** `10.0.2.2` (VirtualBox NAT gateway)
+- **Default gateway:** *(blank — Host-only networks have no gateway)*
 - **Preferred DNS:** `127.0.0.1` (points at itself, correct once AD DS/DNS
   role is installed)
 - DNS encryption (DoH) setting left at default/off — not needed for
@@ -102,17 +102,17 @@ issues hit, and how they were resolved. This becomes the basis for
   - Ignored the expected "can't create DNS delegation" warning (normal
     for a standalone lab forest)
   - Exported the wizard's configuration via **View script** to
-    `Promote-DC.ps1` on the Desktop before installing — this is a
-    reusable `Install-ADDSForest` script for rebuilding the lab later;
-    **note: contains the DSRM password and needs to be scrubbed/
-    parameterized before it goes into the `ad-powershell-toolkit` repo**
-  - Server rebooted automatically after promotion, as expected
+    `Promote-DC.ps1` on the Desktop before installing 
+  — this is a reusable `Install-ADDSForest` script for rebuilding the lab later;
+    **note: this script currently lives only on the VM desktop, NOT in
+    this repo — do not copy it in until the DSRM password is replaced
+    with a parameter or interactive prompt**    
 
 ## Verification (confirmed working)
 
 - Domain login shows `HOMELAB\Administrator` instead of local-only
   Administrator
-- `nslookup homelab.local` resolves to `10.0.2.15` (first query showed
+- `nslookup homelab.local` resolves to `192.168.56.10` (first query showed
   a one-time "DNS request timed out" line — a normal post-reboot
   hiccup, subsequent queries return instantly)
 - **Active Directory Users and Computers** shows the `homelab.local`
@@ -130,7 +130,7 @@ issues hit, and how they were resolved. This becomes the basis for
 - [ ] Move `Promote-DC.ps1` off the VM desktop, scrub the DSRM
       password out of it, and add it to `ad-powershell-toolkit`
 - [ ] Create a Windows 10/11 client VM, join it to the domain
-- [ ] Switch networking from NAT to host-only/internal so DC and
+- [x] Switch networking from NAT to host-only/internal so DC and
       client can reach each other
 - [ ] Build out initial AD structure (OUs, test users, groups)
 - [ ] Start `ad-powershell-toolkit` repo and begin writing/testing
