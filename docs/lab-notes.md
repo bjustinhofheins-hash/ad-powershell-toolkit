@@ -135,3 +135,70 @@ issues hit, and how they were resolved. This becomes the basis for
 - [ ] Build out initial AD structure (OUs, test users, groups)
 - [ ] Start `ad-powershell-toolkit` repo and begin writing/testing
       PowerShell scripts against the live domain
+
+---
+
+## 2026-09-28: OU structure and user lifecycle scripts
+
+### What was built
+
+- **OU structure** (`scripts/setup/New-LabOUStructure.ps1`): a single `HomeLab` OU holding
+  `Users` (split into IT, HR, Finance, Sales, and Operations), `Computers` (`Workstations`, `Servers`),
+  `Groups`, `Service Accounts`, and `Disabled Users`. It also creates one `GG_<Department>` global
+  security group per department.
+- **Default computer location redirected** with `redircmp`, so new domain joins land in
+  `HomeLab\Computers\Workstations` instead of `CN=Computers`.
+- **Bulk onboarding** (`scripts/user-management/New-BulkUsers.ps1`): created 14 users from
+  `data/sample-users.csv`. Usernames follow the pattern first initial + last name (`malvarez`), with a number
+  appended on collision (`jsmith2`). Each user gets a random 16-character temp password, must change it
+  at first logon, and is added to their department group.
+- **Offboarding** (`scripts/user-management/Disable-DepartedUser.ps1`): tested on `jhayes`.
+  The account was disabled, the password scrambled, `GG_Sales` membership removed, the description stamped
+  `DISABLED 2026-09-28 by Administrator - TICKET-1042 resigned`, and the account moved to
+  `Disabled Users`. A snapshot CSV of the original groups and OU is in `C:\Logs\Offboarding\`.
+
+### Why these choices
+
+- **Custom OUs instead of the built-in `Users`/`Computers` containers.** Those are containers,
+  not OUs, so Group Policy can't be linked to them. Everything under one root OU makes the
+  lab's objects easy to find and scope.
+- **Department OUs plus department groups.** OUs are for applying policy and delegating
+  admin rights; groups are for granting access to resources. They answer different questions,
+  so both exist.
+- **Disable instead of delete when offboarding.** A deleted account can't be restored
+  with its SID and group memberships without the AD Recycle Bin. Disabled accounts can be
+  reviewed and then deleted after a retention period.
+- **Privileged accounts are identified by SID.** Domain Admins is always `<domainSID>-512`
+  regardless of the group's display name or the OS language.
+
+### Getting scripts onto the DC
+
+The DC is on a host-only network with no internet, so it can't `git clone`.
+
+- Added a VirtualBox shared folder (**Devices → Shared Folders**) pointing at
+  `~/ad-powershell-toolkit` on the Ubuntu host, with Auto-mount enabled.
+- On the DC, copied it locally before running anything:
+  `Copy-Item -Recurse \\VBOXSVR\ad-powershell-toolkit C:\Lab\ad-powershell-toolkit`
+- Ran `Get-ChildItem -Recurse *.ps1 | Unblock-File`, because files copied from the share
+  can be tagged as remote.
+- Workflow: edit and commit on Ubuntu, then re-copy to the DC. GitHub stays the source of truth.
+
+### Issues and notes
+
+- **Execution policy.** `Get-ExecutionPolicy -List` showed `LocalMachine: RemoteSigned`,
+  the Server 2022 default, so `Set-ExecutionPolicy` wasn't needed. Execution policy
+  is a safety net against accidentally running scripts, not a security boundary: `-ExecutionPolicy Bypass`
+  gets around it. Real script control is code signing or AppLocker/WDAC.
+- **"Directory object not found" on verification.** I ran the verification queries before the
+  scripts themselves, so the OUs didn't exist yet. Running the scripts in order fixed it.
+- **Truncated columns.** `Format-Table` pushed `MemberOf` off-screen. `Format-List` shows every property.
+
+### Verification commands
+
+```powershell
+Get-ADOrganizationalUnit -Filter * -SearchBase "OU=HomeLab,DC=homelab,DC=local" | Select-Object DistinguishedName
+Get-ADUser -Filter * -SearchBase "OU=Users,OU=HomeLab,DC=homelab,DC=local" -Properties Department |
+    Sort-Object Department | Format-Table SamAccountName, Name, Department
+Get-ADGroupMember GG_IT | Select-Object SamAccountName
+Get-ADUser jhayes -Properties Description, MemberOf | Format-List Enabled, Description, MemberOf
+```
