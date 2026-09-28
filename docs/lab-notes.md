@@ -202,3 +202,83 @@ Get-ADUser -Filter * -SearchBase "OU=Users,OU=HomeLab,DC=homelab,DC=local" -Prop
 Get-ADGroupMember GG_IT | Select-Object SamAccountName
 Get-ADUser jhayes -Properties Description, MemberOf | Format-List Enabled, Description, MemberOf
 ```
+
+---
+
+## 2026-09-28: Password policy, fine-grained policy, and lockout troubleshooting
+
+### Domain password and lockout policy
+
+Edited the **Default Domain Policy** in GPMC:
+Computer Configuration → Policies → Windows Settings → Security Settings → Account Policies
+
+| Setting | Value |
+|---|---|
+| Minimum password length | 12 |
+| Enforce password history | 24 |
+| Maximum password age | 365 days |
+| Minimum password age | 1 day |
+| Complexity requirements | Enabled |
+| Account lockout threshold | 5 invalid attempts |
+| Account lockout duration | 15 minutes |
+| Reset lockout counter after | 15 minutes |
+
+Verified with `gpupdate /force` and `Get-ADDefaultDomainPasswordPolicy`.
+
+**Key point:** the domain password policy only applies from a GPO linked at the
+**domain root**. A password policy GPO linked to an OU does nothing for domain accounts
+(it only affects local accounts on computers in that OU).
+
+**On the 365-day max age:** current NIST SP 800-63B guidance recommends against
+forcing periodic resets without evidence of compromise, because they push users toward
+predictable patterns like `Spring2026!` → `Summer2026!`. Long minimum length plus a
+lockout threshold does more for security.
+
+### Fine-grained password policy for IT
+
+IT accounts are higher-value targets, so they get a stricter Password Settings Object:
+
+```powershell
+New-ADFineGrainedPasswordPolicy -Name "PSO_IT_Staff" -Precedence 10 `
+    -MinPasswordLength 16 -PasswordHistoryCount 24 -ComplexityEnabled $true `
+    -MaxPasswordAge "180.00:00:00" -MinPasswordAge "1.00:00:00" `
+    -LockoutThreshold 3 -LockoutDuration "00:30:00" -LockoutObservationWindow "00:30:00" `
+    -ReversibleEncryptionEnabled $false
+Add-ADFineGrainedPasswordPolicySubject PSO_IT_Staff -Subjects GG_IT
+```
+
+- PSOs are applied to **users or global security groups**, not OUs. Applying it to
+  `GG_IT` means anyone added to IT automatically gets the stricter policy.
+- `Get-ADUserResultantPasswordPolicy malvarez` returned `PSO_IT_Staff`. For a non-IT
+  user it returned nothing, meaning the user falls back to the domain policy.
+- When several PSOs apply to one user, the lowest `Precedence` number wins.
+
+### Lockout drill
+
+1. On the Win11 client, entered a wrong password for `HOMELAB\kosei` until the account locked.
+2. On the DC:
+   ```powershell
+   Search-ADAccount -LockedOut | Select-Object SamAccountName, LockedOut
+   Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4740} -MaxEvents 5 | Format-List TimeCreated, Message
+   ```
+   Event **4740** records the locked account and the **caller computer name**, which is the
+   machine the bad passwords came from.
+3. Unlocked with `Unlock-ADAccount kosei`.
+
+**Why the PDC emulator matters:** every DC forwards failed password attempts to the
+PDC emulator, so its Security log is the one place that records every lockout in the
+domain. In a multi-DC environment, that's where to look first.
+
+### Tool: `scripts/helpdesk/Get-AccountLockoutInfo.ps1`
+
+Automates the drill above. For each locked account (or the ones named with `-Identity`),
+it shows when the lockout happened, the bad-password count, which password policy applies,
+and which computer(s) caused the lockout. It flags accounts that locked out 3 or more times
+from the same machine, since that usually means a stale saved credential there
+(an old mapped drive, a phone with the old Wi-Fi/email password, a scheduled task). With
+`-Unlock`, it unlocks the accounts after reporting on them.
+
+```powershell
+.\scripts\helpdesk\Get-AccountLockoutInfo.ps1
+.\scripts\helpdesk\Get-AccountLockoutInfo.ps1 -Identity kosei -Unlock
+```
