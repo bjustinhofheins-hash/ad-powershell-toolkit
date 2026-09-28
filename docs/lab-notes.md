@@ -282,3 +282,91 @@ from the same machine, since that usually means a stale saved credential there
 .\scripts\helpdesk\Get-AccountLockoutInfo.ps1
 .\scripts\helpdesk\Get-AccountLockoutInfo.ps1 -Identity kosei -Unlock
 ```
+
+---
+
+## 2026-09-28: File shares (AGDLP) and Group Policy
+
+### File shares
+
+Built with `scripts/setup/New-DepartmentShares.ps1`:
+
+- `C:\Shares\Departments` shared as `\\AD-DC01\Departments`, with one subfolder per department
+  and **access-based enumeration** enabled
+- `C:\Shares\Public` shared as `\\AD-DC01\Public`
+- Domain local groups created in `HomeLab\Groups`: `DL_Share_<Dept>_RW`, `DL_Share_<Dept>_RO`,
+  and `DL_Share_Public_RW`
+- Nesting: `GG_<Dept>` → `DL_Share_<Dept>_RW`, and `Domain Users` → `DL_Share_Public_RW`
+
+**AGDLP.** Accounts go into Global groups (by role), Global groups go into Domain Local
+groups (by resource and access level), and Permissions go only to the Domain Local groups.
+A new Finance hire only needs to be added to `GG_Finance`, and they get every resource
+Finance has access to. Folder ACLs never change for onboarding or offboarding.
+
+**NTFS vs. share permissions.** Share permissions are set to Authenticated Users: Full
+Control, and NTFS does the actual access control. When both apply, the most restrictive
+wins, so managing permissions in only one place avoids confusing "why can't they write"
+tickets.
+
+**Inheritance from C:\ removed.** By default `C:\` grants `BUILTIN\Users` read access, which
+flows down to anything created under it. Without breaking inheritance, every domain user
+could read every department's folder.
+
+**Departments root folder.** Domain Users get Read & Execute on *this folder only*, so they can
+open the share and list it. Access-based enumeration then hides the subfolders each user
+can't read.
+
+**Test:** signed in as `kosei` (Finance), S: showed only the `Finance` folder.
+`\\AD-DC01\Departments\HR` returned access denied.
+
+### GPO: `U - Drive Maps` (GUI)
+
+Linked to `HomeLab\Users`. Configured under User Configuration → Preferences → Windows Settings
+→ Drive Maps:
+
+| Drive | Location | Action |
+|---|---|---|
+| S: | `\\AD-DC01\Departments` | Update |
+| P: | `\\AD-DC01\Public` | Update |
+
+- **Update** rather than Create, so the mapping is fixed if a user changes it.
+- Drive maps apply at **logon**, so testing needs `gpupdate /force` plus signing out and back in.
+- One S: drive for everyone works because access-based enumeration shows each user only their
+  own department. The alternative is one drive map per department with item-level targeting
+  by security group.
+
+### GPO: `U - Standard User Restrictions` (PowerShell)
+
+Built with `scripts/group-policy/New-StandardUserRestrictionsGPO.ps1`, linked to `HomeLab\Users`:
+
+| Policy | Registry value |
+|---|---|
+| Prohibit access to Control Panel and PC settings | `HKCU\...\Policies\Explorer\NoControlPanel = 1` |
+| Prevent access to the command prompt | `HKCU\Software\Policies\Microsoft\Windows\System\DisableCMD = 2` |
+
+- `DisableCMD = 2` blocks interactive cmd but still allows batch-file logon scripts.
+  `1` would block those too.
+- Administrative Templates settings are just registry values, which is why
+  `Set-GPRegistryValue` can set them without the GUI.
+
+**IT exemption with security filtering.** `GG_IT` has **Deny** on the *Apply Group Policy*
+permission, so IT staff don't get the restrictions even though their accounts are in an OU where
+the GPO is linked. Deny always wins over Allow.
+
+`Set-GPPermission` can only grant permissions, so the script writes the Deny directly to the GPO
+object's ACL in AD (`CN={GUID},CN=Policies,CN=System,...`) using the Apply Group Policy
+extended right (`edacfd8f-ffb3-11d1-b41d-00a0c968f939`). That's what GPMC's Delegation →
+Advanced does behind the scenes.
+
+**Test:** `kosei` was blocked from Control Panel and cmd. For `malvarez` (IT), `gpresult /r` listed
+the GPO under "not applied" with the reason **Denied (Security)**.
+
+### Useful commands
+
+```powershell
+Get-SmbShare Departments, Public | Format-Table Name, Path, FolderEnumerationMode
+(Get-Acl C:\Shares\Departments\Finance).Access | Format-Table IdentityReference, FileSystemRights, IsInherited
+Get-GPPermission -Name 'U - Standard User Restrictions' -All | Format-Table Trustee, Permission, Denied
+Get-GPOReport -Name 'U - Standard User Restrictions' -ReportType Html -Path $env:USERPROFILE\Desktop\gpo-report.html
+gpresult /r          # on the client: which GPOs applied and which were filtered out
+```
