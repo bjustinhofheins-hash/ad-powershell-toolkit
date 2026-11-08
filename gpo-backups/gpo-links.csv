@@ -1,0 +1,4 @@
+"GPO","SOMPath","Enabled","NoOverride"
+"U - Standard User Restrictions","homelab.local/HomeLab/Users","true","false"
+"Default Domain Policy","homelab.local","true","false"
+"Default Domain Controllers Policy","homelab.local/Domain Controllers","true","false"

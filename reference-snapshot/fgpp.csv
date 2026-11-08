@@ -1,0 +1,2 @@
+"Name","Precedence","MinPasswordLength","MaxPasswordAge","MinPasswordAge","PasswordHistoryCount","ComplexityEnabled","LockoutThreshold","LockoutDuration","AppliesTo"
+"PSO_IT_Staff","10","16","180.00:00:00","1.00:00:00","24","True","3","00:30:00","GG_IT"
