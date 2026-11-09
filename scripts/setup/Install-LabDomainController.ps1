@@ -7,6 +7,8 @@
     (homelab.local by default).
 
 .DESCRIPTION
+    0. Host settings: makes NLA wait for the local DC (so the network profile is
+       DomainAuthenticated, not Public, after boot) and enables Remote Desktop.
     1. Preflight: checks the computer name, that the expected static IP is present and DHCP is
        disabled on that adapter, and that the server is not already domain-joined.
     2. Installs AD-Domain-Services, DNS, GPMC and the AD management tools if missing.
@@ -70,8 +72,39 @@ function Test-SecureStringEqual {
     }
 }
 
+function Set-RegistryDword {
+    param([string]$Path, [string]$Name, [int]$Value, [string]$Reason)
+    $current = (Get-ItemProperty -Path $Path -Name $Name -ErrorAction SilentlyContinue).$Name
+    if ($current -eq $Value) {
+        Write-Log "$Reason already set ($Name = $Value)."
+    }
+    elseif ($PSCmdlet.ShouldProcess("$Path\$Name", "Set to $Value ($Reason)")) {
+        if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+        New-ItemProperty -Path $Path -Name $Name -PropertyType DWord -Value $Value -Force | Out-Null
+        Write-Log "$Reason set ($Name = $Value, was '$current')."
+    }
+}
+
 try {
     Write-Log "Target forest: $DomainName ($NetbiosName), mode $ForestMode"
+
+    # --- Host settings (applied whether or not already promoted) -------------------------------
+    # NLA checks for a domain before AD DS starts on the DC itself, fails, and falls back to the
+    # Public firewall profile. This makes it wait for the local DC so the profile is DomainAuthenticated.
+    Set-RegistryDword -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters' `
+        -Name 'AlwaysExpectDomainController' -Value 1 -Reason 'NLA waits for local DC'
+
+    # Remote Desktop, so the build scripts can be run over RDP (through an SSH tunnel in the lab).
+    Set-RegistryDword -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+        -Name 'fDenyTSConnections' -Value 0 -Reason 'Remote Desktop enabled'
+    $rdpRules = @(Get-NetFirewallRule -DisplayGroup 'Remote Desktop' | Where-Object Enabled -eq 'False')
+    if ($rdpRules.Count -eq 0) {
+        Write-Log 'Remote Desktop firewall rules already enabled.'
+    }
+    elseif ($PSCmdlet.ShouldProcess('Remote Desktop firewall rules', 'Enable')) {
+        $rdpRules | Enable-NetFirewallRule
+        Write-Log "Enabled $($rdpRules.Count) Remote Desktop firewall rule(s)."
+    }
 
     # --- Already promoted? ---------------------------------------------------------------------
     $cs = Get-CimInstance -ClassName Win32_ComputerSystem
