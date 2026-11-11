@@ -8,6 +8,9 @@ issues hit, and how they were resolved. This becomes the basis for
 
 ## Environment
 
+> Original build (VirtualBox on the laptop). The lab now runs on Proxmox; see
+> [2026-11-07 to 2026-11-10: Rebuild on Proxmox from code](#2026-11-07-to-2026-11-10-rebuild-on-proxmox-from-code).
+
 - **Host:** ENVY laptop, Ubuntu, 15GB RAM, 4 CPU cores (Intel)
 - **Hypervisor:** VirtualBox (installed via `apt`)
 - **Guest OS:** Windows Server 2022 Evaluation (downloaded from Microsoft
@@ -127,13 +130,15 @@ issues hit, and how they were resolved. This becomes the basis for
 - [x] Set a static IP on the DC
 - [x] Promote server to Domain Controller (install AD DS role, run
       the promotion wizard)
-- [ ] Move `Promote-DC.ps1` off the VM desktop, scrub the DSRM
+- [x] Move `Promote-DC.ps1` off the VM desktop, scrub the DSRM
       password out of it, and add it to `ad-powershell-toolkit`
-- [ ] Create a Windows 10/11 client VM, join it to the domain
+      (replaced by `scripts/setup/Install-LabDomainController.ps1`, which
+      prompts for the DSRM password and never stores it)
+- [x] Create a Windows 10/11 client VM, join it to the domain
 - [x] Switch networking from NAT to host-only/internal so DC and
       client can reach each other
-- [ ] Build out initial AD structure (OUs, test users, groups)
-- [ ] Start `ad-powershell-toolkit` repo and begin writing/testing
+- [x] Build out initial AD structure (OUs, test users, groups)
+- [x] Start `ad-powershell-toolkit` repo and begin writing/testing
       PowerShell scripts against the live domain
 
 ---
@@ -370,3 +375,181 @@ Get-GPPermission -Name 'U - Standard User Restrictions' -All | Format-Table Trus
 Get-GPOReport -Name 'U - Standard User Restrictions' -ReportType Html -Path $env:USERPROFILE\Desktop\gpo-report.html
 gpresult /r          # on the client: which GPOs applied and which were filtered out
 ```
+
+---
+
+## 2026-11-07 to 2026-11-10: Rebuild on Proxmox from code
+
+### Why
+
+- VirtualBox on the laptop crashed, and the laptop was underpowered for a DC plus a client
+  alongside Ubuntu.
+- The lab moved to the HP ENVY desktop running **Proxmox VE 9** (i5-7400, 12 GB RAM, 128 GB SSD + 1 TB HDD).
+- **Rebuilt from the repo instead of migrating the VDI.** A disk migration would have quietly carried
+  over anything configured only in a GUI. A rebuild proves the repo is complete and doubles as a
+  disaster-recovery test.
+
+### Step 1: Capture the old lab before retiring it
+
+- `Backup-GPO -All` → `gpo-backups/`, plus `gpo-links.csv` (Backup-GPO doesn't record where GPOs are linked).
+- `reference-snapshot/`: OUs, users, groups and memberships, the domain password policy, and the PSO,
+  exported to CSV. This is what the rebuild was checked against.
+- **Finding:** the old DC had only three GPOs. `U - Drive Maps` (built in the GUI on 2026-09-28) was gone,
+  and there was no `Drives.xml` anywhere in SYSVOL. The domain password policy and `PSO_IT_Staff` also
+  existed only as GUI settings and one-off commands. Those gaps are exactly why the rebuild had to be from code.
+
+### Step 2: Close the gaps in code
+
+| Script | Replaces |
+|---|---|
+| `scripts/group-policy/Set-DomainPasswordPolicy.ps1` | Default Domain Policy edited in GPMC |
+| `scripts/group-policy/New-ITStaffPasswordPolicy.ps1` | One-off `New-ADFineGrainedPasswordPolicy` command |
+| `scripts/group-policy/New-DriveMappingsGPO.ps1` | `U - Drive Maps` built in the GUI (now `U - Drive Mappings`) |
+| `scripts/setup/Install-LabDomainController.ps1` | Promotion wizard + `Promote-DC.ps1` on the old DC's desktop |
+| `scripts/setup/Set-LabDomainDefaults.ps1` | PDC time source set by hand; moving stray computers |
+| `scripts/setup/Test-LabAgainstSnapshot.ps1` | Checking the rebuild by eye |
+
+- **The password policy is written into the Default Domain Policy GPO** (`GptTmpl.inf` + a version bump),
+  not set with `Set-ADDefaultDomainPasswordPolicy`. DCs re-apply the Default Domain Policy on every
+  security refresh, which would revert a direct change to the domain object.
+- **A GPP drive map from code needs more than `Drives.xml`.** The GPO also has to list the Drive Maps
+  client-side extension in `gPCUserExtensionNames`, and its *user* version (the high 16 bits of
+  `versionNumber`) has to be bumped in both AD and `GPT.INI`. Otherwise clients skip the GPO.
+- **The old Default Domain Policy backup was not imported.** Importing it would overwrite the new domain's
+  DDP and blur the "built from code" result. The backups stay as reference.
+- New scripts follow the toolkit conventions: `#Requires`, `SupportsShouldProcess`, idempotent, logs to `C:\Logs\`.
+  Each was dry-run with `-WhatIf` on the old DC before it was retired.
+
+### Step 3: Proxmox host prep
+
+- **Repositories:** already correct. The enterprise PVE and Ceph repos were `Enabled: false`, and
+  `pve-no-subscription` was active. The "no valid subscription" popup at login is expected and harmless.
+- **Updates:** `apt update && apt full-upgrade` (74 packages, always `full-upgrade` on Proxmox).
+  A new kernel was installed (`7.0.14-28-pve`), so the host was rebooted before building anything.
+- **Isolated lab network:** added `vmbr1` with `bridge-ports none` and `192.168.56.1/24`, no gateway.
+  `net.ipv4.ip_forward = 0` confirms the host doesn't route between the lab and the home LAN.
+- **Timezone:** was `America/Adak` from the installer map. Fixed with `timedatectl set-timezone America/Denver`.
+- **Storage:** Proxmox was installed on the 128 GB SSD only (~94 GB usable). The 1 TB HDD still had the
+  old Windows NTFS partitions. Mounted read-only first (33 MB of system files, nothing to keep), then:
+  ```bash
+  wipefs --all /dev/sdb1 /dev/sdb2 && wipefs --all /dev/sdb
+  pvcreate /dev/sdb && vgcreate vmdata /dev/sdb
+  lvcreate -l 95%FREE --thinpool data vmdata
+  lvchange -Zn vmdata/data        # zeroing off: single-tenant lab, faster writes on an HDD
+  pvesm add lvmthin vmdata --vgname vmdata --thinpool data --content images,rootdir
+  ```
+  The 5% left free is headroom for thin-pool metadata.
+- **ISOs** were downloaded straight onto the host with `wget` (Evaluation Center links), not through the laptop.
+  `file *.iso` shows each volume label (`SSS_X64FREE...` = Server, `CENA_X64FREE...` = Win11 Enterprise) to
+  confirm the right image landed under the right name.
+
+### Step 4: VMs
+
+| VM | ID | Disk | Notes |
+|---|---|---|---|
+| `AD-DC01` | 110 | 40 GB on `local-lvm` (SSD) | Server 2022 Standard (Desktop Experience), 2 vCPU / 4 GB, `192.168.56.10` |
+| `WIN11-CL01` | 120 | 64 GB on `vmdata` (HDD) | Windows 11 Enterprise eval, 2 vCPU / 4 GB, vTPM 2.0, `192.168.56.20` |
+
+Created with `qm create` rather than the web UI so the build is repeatable (and a step toward Terraform):
+q35, OVMF with pre-enrolled Secure Boot keys, `virtio-scsi-single`, VirtIO NIC on `vmbr1`, guest agent enabled.
+
+- `balloon 0` on the DC: a domain controller shouldn't have memory taken away underneath it.
+- Proxmox adds a **`vmgenid`** automatically. Server 2016+ uses the VM-Generation ID to detect a snapshot
+  restore and protect AD from USN rollback. A snapshot was taken *before* promotion (`pre-promotion`);
+  a DC should never be rolled back after.
+- Before promotion: static IP, DHCP disabled on the adapter (removes the leftover APIPA address),
+  timezone, and rename to `AD-DC01`, all before AD exists, because renaming a DC afterward is painful.
+
+### Getting scripts onto the DC (new workflow)
+
+There's no shared folder on Proxmox, and the lab network has no internet. This replaced `\\VBOXSVR`:
+
+1. Commit on Ubuntu, then `git archive --format=zip -o /tmp/ad-powershell-toolkit.zip HEAD`.
+   Only committed files ship, so temp-password CSVs or half-finished edits can't reach the DC.
+2. `scp` the zip to `/srv/labdrop/` on the Proxmox host.
+3. On the host: `timeout 120 python3 -m http.server 8000 --bind 192.168.56.1 --directory /srv/labdrop`.
+   Bound only to the isolated bridge, serving one folder, and it shuts itself off.
+4. On the DC (via `qm guest exec`): remove the old copy, `Invoke-WebRequest` the zip, `Expand-Archive`,
+   and `Unblock-File` the scripts.
+
+Two ways to work on the DC:
+
+- **`qm guest exec 110 -- powershell ...`** from the Proxmox SSH session for read-only checks and host config.
+  It runs as SYSTEM, so anything that should be attributed to an admin (or writes to the admin's desktop)
+  doesn't go this way.
+- **RDP through an SSH tunnel** for the build scripts, as `HOMELAB\Administrator`:
+  `ssh -N -L 13389:192.168.56.10:3389 root@10.61.1.50`, then Remmina to `localhost:13389`.
+
+### Time
+
+Proxmox already syncs to internet NTP, so it serves the lab:
+
+- On the host: `echo 'allow 192.168.56.0/24' > /etc/chrony/conf.d/ad-lab.conf && systemctl restart chrony`.
+  chrony refuses requests from anywhere else.
+- On the DC (PDC emulator): `w32tm /config /manualpeerlist:192.168.56.1,0x8 /syncfromflags:manual /reliable:yes /update`.
+  `w32tm /query /status` showed source `192.168.56.1`, stratum 4. Now in `Set-LabDomainDefaults.ps1`.
+- Chain: internet NTP → Proxmox → `AD-DC01` → domain members.
+
+### Issues hit + fixes
+
+- **Missed "Press any key to boot from CD"** → dropped to the UEFI boot menu. Picking the DVD-ROM entry
+  and tapping a key worked. Clicking into the console first gives it keyboard focus.
+- **No disks in Windows Setup** → Windows has no VirtIO drivers. Load driver → virtio-win CD →
+  `vioscsi\2k22\amd64` (Server) or `vioscsi\w11\amd64` (Win11).
+- **Guest agent "not running" while the QEMU-GA service was running** → the agent talks over a VirtIO serial
+  channel, and that driver was missing because `virtio-win-guest-tools.exe` hadn't completed.
+  `virtio-win-gt-x64.msi` from the CD plus a reboot fixed both the agent and the network driver.
+- **No paste in the noVNC console** → did the configuration through `qm guest exec` from the host instead,
+  and used RDP once the DC was up.
+- **Bash ate the backslashes** in an unquoted Windows path passed to `qm guest exec ... -File C:\Lab\...`.
+  Windows paths go in single quotes.
+- **`qm guest exec` returned only a PID** → it waits 30 seconds by default. `qm guest exec-status 110 <pid>`
+  gets the result, or use `--timeout`.
+- **DC network profile was Public, not DomainAuthenticated, after promotion.** NLA checks for a domain before
+  AD DS has started on the DC itself, fails, and falls back to Public (stricter firewall).
+  Fix: `HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\AlwaysExpectDomainController = 1`.
+  `Restart-Service NlaSvc` timed out, and a reboot applied it. Now in `Install-LabDomainController.ps1`,
+  along with enabling RDP.
+- **`dcdiag /q` failed `DFSREvent`** on the fresh DC. Expected: it flags SYSVOL warnings from the first boot
+  and clears after 24 hours. `Get-SmbShare SYSVOL,NETLOGON` confirmed both shares were up.
+- **Client DNS test came back empty** right after setting the static IP. Timing only; after the rename
+  reboot, `homelab.local` resolved and LDAP (389) to the DC was reachable.
+- **Win11 setup with no internet** → "I don't have internet" / "Domain join instead" creates a local account
+  (`labadmin`); the real domain join happens afterward from Settings → Accounts → Access work or school.
+- **Signing in to the client as `Administrator` failed** → that's the client's local Administrator (disabled
+  by default). The domain account needs the prefix: `HOMELAB\Administrator`.
+- **Remmina "failed to connect to localhost"** → the SSH tunnel wasn't running.
+- **Client timezone was Pacific** from Setup. The actual time was right (Kerberos would have refused the
+  login otherwise), so it was display only. Fixed with `Set-TimeZone`.
+- **WIN11-CL01 landed in `CN=Computers`.** `New-LabOUStructure.ps1` has a `-RedirectDefaultComputers` switch,
+  but it wasn't passed during the rebuild, and the snapshot doesn't cover computer objects, so the comparison
+  couldn't catch it. Fixed with `Set-LabDomainDefaults.ps1 -MoveExistingComputers`; the README run order now
+  includes the switch.
+
+### Verification
+
+- **`Test-LabAgainstSnapshot.ps1`:** first run was 3/5 MATCH. Both differences were `jhayes`: in the reference
+  he was disabled, in `Disabled Users`, and out of `GG_Sales`, because the snapshot was taken after the
+  2026-09-28 offboarding test. Replaying `Disable-DepartedUser.ps1 -Identity jhayes -Reason "TICKET-1042 resigned"`
+  brought it to **5/5 MATCH**: 13 OUs, 14 users, 16 groups with memberships, the domain policy, and the PSO.
+- **`kosei` (Finance) on WIN11-CL01:** `gpresult` showed both `U - Standard User Restrictions` and
+  `U - Drive Mappings` applied, and the AGDLP chain `GG_Finance` → `DL_Share_Finance_RW`. S: showed only Finance.
+- **`malvarez` (IT):** a password under 16 characters was rejected (`PSO_IT_Staff`).
+- **DC health:** NTDS, DNS, Netlogon, and ADWS running; `Get-ADDomain` showed `homelab.local` / `HOMELAB` at
+  the Windows Server 2016 functional level.
+- **Idempotency:** re-running `Install-LabDomainController.ps1` on the finished DC reported every setting
+  "already set" and "Already a domain controller ... Nothing to do."
+
+### Retired
+
+- The VirtualBox VMs (`AD-DC01`, `AD-CLIENT01`) were unregistered with `VBoxManage unregistervm` (no `--delete`).
+  Their files stay in `~/VirtualBox VMs/` as a backup. The old DC must never be booted on a network shared with
+  the new one.
+
+### Notes and follow-ups
+
+- Evaluation licenses: about 90 days for the Win11 client and 180 for the DC. Since the lab rebuilds from the repo,
+  letting them expire and rebuilding is a fine plan.
+- [ ] SSH key login for Proxmox, then turn off password login
+- [ ] Provision the VMs with Terraform (Proxmox provider) instead of `qm create`
+- [ ] Break/fix scenarios: trust relationship failures, DNS, time skew
