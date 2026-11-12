@@ -553,3 +553,128 @@ Proxmox already syncs to internet NTP, so it serves the lab:
 - [ ] SSH key login for Proxmox, then turn off password login
 - [ ] Provision the VMs with Terraform (Proxmox provider) instead of `qm create`
 - [ ] Break/fix scenarios: trust relationship failures, DNS, time skew
+
+## 2026-11-11: Break/fix 1, broken trust relationship (plus an activation surprise)
+
+### Housekeeping first
+
+- **Install ISOs ejected** on both VMs: `qm set <id> --ide2 none --ide0 none`.
+- **Gotcha:** `qm set --ideN none` also adds that drive to the boot order. On the running DC it was queued
+  (`qm pending 110` showed `new boot: order=scsi0;ide2;ide0`) and undone with `qm set 110 --revert boot`.
+  The client was powered off, so the change applied immediately, and `terraform plan` caught it as drift
+  (`boot_order` losing `"ide0"`). `terraform apply` put it back to `scsi0;ide2`, and the next
+  `terraform plan -detailed-exitcode` returned 0. The code stays the source of truth for the VMs.
+
+### Scenario: "The trust relationship between this workstation and the primary domain failed"
+
+**The real-world cause, reproduced.** Every domain member has a computer account (`WIN11-CL01$`) with a
+random password that Netlogon rotates about every 30 days. The client stores it as an LSA secret and the DC
+stores it in AD. Restore the client from an old snapshot, and it presents a password the DC no longer accepts.
+
+**Baseline (healthy):**
+
+- `Test-ComputerSecureChannel` → `True`
+- `nltest /sc_query:homelab.local` → `Trusted DC Name \\AD-DC01.homelab.local`, `NERR_Success`
+- DC: `Get-ADComputer WIN11-CL01 -Properties PasswordLastSet` → `11/8/2026 9:04:06 PM` (domain join)
+
+**Break:**
+
+1. `qm snapshot 120 pre-trust-break`. The guest agent froze the filesystem through VSS, and the snapshot
+   covered the OS disk, EFI vars, and vTPM state.
+2. Rotated the machine password **twice** through the guest agent (runs as SYSTEM):
+   `nltest /sc_change_pwd:homelab.local`. Twice because the DC also accepts the *previous* machine password,
+   so a snapshot one rotation behind can still work. DC `PasswordLastSet` → `11/11/2026 3:48:37 PM`.
+3. `qm rollback 120 pre-trust-break --start 1`. The client boots holding a password two rotations old.
+
+**Symptoms:**
+
+- A domain sign-in on the client fails with *"The trust relationship between this workstation and the
+  primary domain failed."* Local accounts (`.\labadmin`) still sign in.
+- `Test-ComputerSecureChannel` → `False`, "the secure channel ... is broken".
+- `nltest /sc_query` → Trusted DC Name blank, `Status = 5 0x5 ERROR_ACCESS_DENIED`.
+
+**Diagnosis:**
+
+| Where | Event | Meaning |
+|---|---|---|
+| Client, System log | NETLOGON **3210** | Couldn't authenticate with `\\AD-DC01`; "the password for this computer account is not recognized" |
+| Client, System log | NETLOGON 5719 | No secure session. Common at boot on its own, so only meaningful next to 3210 |
+| DC, System log | NETLOGON **5722** | Session setup from `WIN11-CL01` (`WIN11-CL01$`) failed: access denied |
+
+- **Ruled out DNS and the network:** the client found the DC and the DC answered. `ACCESS_DENIED` means the
+  credentials were rejected, not that the DC couldn't be reached.
+- **Ruled out time skew:** that shows up as Kerberos errors, not a Netlogon access-denied.
+- On a real network, DC event **5722** names the broken machine before anyone opens a ticket.
+
+**Fix (in place, no rejoin, no reboot):**
+
+1. Sign in as the local admin (`.\labadmin`). A broken trust can't block a local account.
+2. Terminal (Admin):
+   ```powershell
+   Test-ComputerSecureChannel -Repair -Credential Administrator@homelab.local
+   ```
+   → `True`.
+3. Verified: nltest back to `NERR_Success`; DC `PasswordLastSet` → `11/11/2026 5:19:58 PM` (a new password
+   on both sides).
+
+The first repair attempt was rejected because the noVNC console mistyped the `\` in `HOMELAB\Administrator`.
+The UPN form (`Administrator@homelab.local`) avoids the backslash.
+
+**Why not unjoin and rejoin?** It works, but it needs reboots, a local admin, and domain credentials anyway,
+and if someone deletes the computer object along the way, its group memberships and any delegated permissions
+go with it. Repairing the secure channel keeps the same object and SID.
+
+**Prevention:**
+
+- Don't restore domain members from snapshots or backups more than one password rotation old (about 30 days).
+  Delete test snapshots when done. `pre-trust-break` was deleted after this scenario, since rolling back to it
+  would break the trust again.
+- Repair with `Test-ComputerSecureChannel -Repair` (or `Reset-ComputerMachinePassword`) before considering a rejoin.
+- Watch DC event 5722 to find broken machines early.
+
+### Side incident: client shutting itself down every hour
+
+**Symptom:** WIN11-CL01 powered off on its own, about an hour after each boot.
+
+**Diagnosis:**
+
+- `pvenode task list --vmid 120` had no `qmshutdown` or `qmstop`, so the host didn't do it.
+- Windows System log, event **1074**: `C:\WINDOWS\system32\wlms\wlms.exe` initiated the shutdown,
+  *"The license period for this installation of Windows has expired."*
+- `slmgr /dli` → `EnterpriseEval`, `License Status: Notification`, `0xC004F009 (grace time expired)`.
+- The DC was heading for the same thing: `Initial grace period`, 7 days left.
+
+**Cause:** the evaluation editions have to activate online, and the lab network is isolated. The eval clock
+had never started; both VMs were living on the activation grace period. (This corrects the earlier note that
+the eval clocks were simply running.)
+
+**Fix: a temporary, controlled NAT window on the Proxmox host.**
+
+1. On pve, blocks first, then the path (runtime only, nothing persisted):
+   ```bash
+   iptables -I FORWARD 1 -s 192.168.56.0/24 -d 10.61.1.0/24 -m comment --comment lab-activation -j DROP   # home LAN
+   iptables -I FORWARD 2 -s 192.168.56.0/24 -d 100.64.0.0/10 -m comment --comment lab-activation -j DROP  # Tailscale
+   iptables -t nat -A POSTROUTING -s 192.168.56.0/24 -o vmbr0 -m comment --comment lab-activation -j MASQUERADE
+   sysctl -w net.ipv4.ip_forward=1
+   ```
+2. On each VM, an in-memory default route:
+   `New-NetRoute -DestinationPrefix 0.0.0.0/0 -InterfaceAlias Ethernet -NextHop 192.168.56.1 -PolicyStore ActiveStore`.
+3. **The DC still couldn't resolve names.** Raw IP worked (`Test-NetConnection 1.1.1.1 -Port 443` → True), and
+   lookups through 1.1.1.1 worked, so the problem was the DC's DNS server: it had cached failures from its isolated
+   period. `Clear-DnsServerCache -Force` fixed it. The DC has no forwarders and uses root hints, so the lab never
+   needs the home router for DNS, and the home LAN block needed no exceptions.
+4. `slmgr /ato` on both VMs:
+   - AD-DC01: `Licensed`, expires **2027-05-10** (a fresh 180 days)
+   - WIN11-CL01: `Licensed`, expires **2027-02-09** (a fresh 90 days)
+5. Closed: `ip_forward=0` first, then the three rules removed (`iptables-save | grep lab-activation` empty) and the
+   routes removed from both VMs. Verified: `default routes left: 0` and `1.1.1.1:443` → False on both.
+
+**Prevention:** activate every new eval VM within its first few days using the same window. That will apply to
+each VM Terraform clones from a template.
+
+### Notes and follow-ups
+
+- [x] Break/fix: trust relationship failure
+- [ ] Break/fix: client DNS pointed away from the DC
+- [ ] Break/fix: time skew breaking Kerberos
+- [ ] Possible break/fix: DNS recursion (root hints / forwarders)
