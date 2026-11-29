@@ -172,6 +172,36 @@ Add `-WhatIf` to any script to preview it first.
 - **An isolated lab network.** The lab bridge has no uplink, so the lab can't leak onto the home network, and it is reached only through the hypervisor.
 - **Logging.** Every action is written to a timestamped log under `C:\Logs\`.
 
+## Commit safety (secrets)
+
+Secrets never go in this repo. Two layers enforce that:
+
+- **`.gitignore`** blocks secret files: the temp-password output CSVs (`new-users-*.csv`, `*-passwords*.csv`), `*.log`, plus `.env*` (except `.env.example`), `*.pem`, `*.key`, `secrets/` and `kubeconfig`.
+- **A [gitleaks](https://github.com/gitleaks/gitleaks) pre-commit hook** (`.githooks/pre-commit`) scans the staged changes on every commit and blocks the commit if anything looks like a secret: an API token, a private key, a password in a script. Its output is redacted, so the value is never printed.
+
+Passwords are never stored in the repo: temp passwords are written only to the admin's Desktop on the DC, and the DSRM password is prompted for at run time.
+
+### Setup on a new clone
+
+Git doesn't run hooks from a fresh clone automatically. Turn it on once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hook needs `gitleaks` on your `PATH` (or in `~/.local/bin`). If gitleaks is missing, the hook refuses to commit instead of letting the commit through unchecked.
+
+### When the hook blocks a commit
+
+- **A real secret:** take it out of the file, move it where it belongs (see above), re-stage and commit again. If it was ever committed or pushed before, rotate it: assume it's exposed.
+- **A false positive:** add a `gitleaks:allow` comment on that line, or skip the check once with `git commit --no-verify`.
+
+To scan the full history at any time:
+
+```bash
+gitleaks git . --redact
+```
+
 ## Roadmap
 
 - [x] Domain controller (`homelab.local`)

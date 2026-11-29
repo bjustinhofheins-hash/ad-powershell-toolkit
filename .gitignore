@@ -1,0 +1,12 @@
+# Generated output: temp-password CSVs stay on the DC desktop only
+new-users-*.csv
+*-passwords*.csv
+*.log
+
+# Secrets: never commit (see ~/.claude/CLAUDE.md)
+.env*
+!.env.example
+*.pem
+*.key
+secrets/
+kubeconfig

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Block commits that contain secrets. Bypass a false positive once with: git commit --no-verify
+GITLEAKS="$(command -v gitleaks || echo "$HOME/.local/bin/gitleaks")"
+if [ ! -x "$GITLEAKS" ]; then
+  echo "pre-commit: gitleaks not found; refusing to commit unchecked. Install it or use --no-verify." >&2
+  exit 1
+fi
+exec "$GITLEAKS" git --pre-commit --staged --redact --no-banner --log-level warn --verbose
