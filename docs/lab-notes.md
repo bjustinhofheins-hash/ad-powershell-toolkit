@@ -550,7 +550,7 @@ Proxmox already syncs to internet NTP, so it serves the lab:
 
 - Evaluation licenses: about 90 days for the Win11 client and 180 for the DC. Since the lab rebuilds from the repo,
   letting them expire and rebuilding is a fine plan.
-- [ ] SSH key login for Proxmox, then turn off password login
+- [x] SSH key login for Proxmox, then turn off password login
 - [ ] Provision the VMs with Terraform (Proxmox provider) instead of `qm create`
 - [ ] Break/fix scenarios: trust relationship failures, DNS, time skew
 
